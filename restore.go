@@ -205,15 +205,43 @@ func Browse(ctx context.Context, sess *pbs.ReaderSession, name string) (*catalog
 		return nil, fmt.Errorf("gopbs: catalog has no entry for %s", meta)
 	}
 
+	root := &catalog.Entry{Name: meta, Type: catalog.TypeDirectory}
+	dirs := map[string]*catalog.Entry{".": root}
 	if format == FormatV2 {
-		payload = "" // listing needs the metadata stream only
+		// One sequential pass over the metadata stream: walking the random-
+		// access FS re-reads every ancestor's goodbye table per directory.
+		rc, err := sess.OpenDynamicIndex(ctx, meta)
+		if err != nil {
+			return nil, err
+		}
+		defer rc.Close()
+		r := pxar.NewReaderV2(rc, nil)
+		for {
+			n, err := r.Next()
+			if err == io.EOF {
+				return root, nil
+			}
+			if err != nil {
+				return nil, err
+			}
+			if n.Path == "" {
+				continue
+			}
+			mode := pxar.FileMode(n.Mode)
+			e := &catalog.Entry{Name: path.Base(n.Path), Type: catalogType(mode)} // ponytail: a hardlink lists as a 0-byte file
+			if mode.IsRegular() {
+				e.Size, e.MtimeSecs = n.Size, n.MtimeSecs
+			}
+			dirs[path.Dir(n.Path)].Children = append(dirs[path.Dir(n.Path)].Children, e)
+			if mode.IsDir() {
+				dirs[n.Path] = e
+			}
+		}
 	}
 	fsys, err := openArchive(ctx, sess, format, meta, payload)
 	if err != nil {
 		return nil, err
 	}
-	root := &catalog.Entry{Name: meta, Type: catalog.TypeDirectory}
-	dirs := map[string]*catalog.Entry{".": root}
 	err = fs.WalkDir(fsys, ".", func(p string, d fs.DirEntry, err error) error {
 		if err != nil || p == "." {
 			return err

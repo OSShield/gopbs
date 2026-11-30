@@ -540,9 +540,14 @@ func (m *Server) handleReaderH2(sess *session, w http.ResponseWriter, r *http.Re
 			return
 		}
 		// The real server serves only chunks of downloaded indexes.
-		if strings.HasSuffix(name, ".didx") {
+		switch {
+		case strings.HasSuffix(name, ".didx"):
 			for i := 4096; i+40 <= len(data); i += 40 {
 				sess.allowed[hex.EncodeToString(data[i+8:i+40])] = true
+			}
+		case strings.HasSuffix(name, ".fidx"):
+			for i := 4096; i+32 <= len(data); i += 32 {
+				sess.allowed[hex.EncodeToString(data[i:i+32])] = true
 			}
 		}
 		w.Write(data)

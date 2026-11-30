@@ -320,6 +320,11 @@ func (r *Reader) metadata(n *Node) (typ, length uint64, err error) {
 	}
 	for {
 		if typ, length, err = r.peek(); err != nil {
+			// A fifo or socket ends with its entry: when it is the last
+			// child, a reader bounded by its directory has nothing to peek.
+			if m := n.Mode & modeTypeMask; errors.Is(err, io.ErrUnexpectedEOF) && (m == modeFifo || m == modeSocket) {
+				return 0, 0, nil
+			}
 			return 0, 0, err
 		}
 		want, ok := metadataRecord(typ)
@@ -499,7 +504,7 @@ func (r *Reader) peek() (typ, length uint64, err error) {
 	var hdr [HeaderSize]byte
 	if _, err := io.ReadFull(r.br, hdr[:]); err != nil {
 		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
-			return 0, 0, fmt.Errorf("pxar: truncated archive at %d", r.pos)
+			return 0, 0, fmt.Errorf("pxar: truncated archive at %d: %w", r.pos, io.ErrUnexpectedEOF)
 		}
 		return 0, 0, err
 	}

@@ -3,6 +3,10 @@ package pbs_test
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"io"
 	"strings"
@@ -340,5 +344,63 @@ func TestDecodeBlob(t *testing.T) {
 	bad[20] ^= 1
 	if _, err := pbs.DecodeBlob(bad, nil); err == nil || !strings.Contains(err.Error(), "crc") {
 		t.Fatalf("bad crc: err = %v", err)
+	}
+}
+
+// TestFixedIndex streams and random-reads a VM disk image: a fixed index
+// built by hand, as the mock's upload path only writes dynamic ones.
+func TestFixedIndex(t *testing.T) {
+	const chunkSize = 64 << 10
+	img := randomBytes(chunkSize*2 + 1234) // three chunks, a short last one
+	m := pbstest.NewServer(t)
+	enc := pbs.NewBlobEncoder()
+
+	fidx := make([]byte, 4096)
+	copy(fidx, []byte{47, 127, 65, 237, 145, 253, 15, 205})
+	binary.LittleEndian.PutUint64(fidx[64:], uint64(len(img)))
+	binary.LittleEndian.PutUint64(fidx[72:], chunkSize)
+	csum := sha256.New()
+	for off := 0; off < len(img); off += chunkSize {
+		chunk := img[off:min(off+chunkSize, len(img))]
+		d := sha256.Sum256(chunk)
+		m.ChunksEncoded[hex.EncodeToString(d[:])] = enc.Encode(chunk, true)
+		fidx = append(fidx, d[:]...)
+		csum.Write(d[:])
+	}
+	manifest, _ := json.Marshal(map[string]any{
+		"backup-type": "vm", "backup-id": "100", "backup-time": 1700000000,
+		"files": []map[string]any{{"filename": "drive-scsi0.img.fidx", "size": len(img),
+			"csum": hex.EncodeToString(csum.Sum(nil)), "crypt-mode": "none"}},
+	})
+	m.Snapshots = append(m.Snapshots, &pbstest.Snapshot{
+		Type: "vm", ID: "100", Time: 1700000000,
+		Files: map[string][]byte{"drive-scsi0.img.fidx": fidx, "index.json.blob": enc.Encode(manifest, false)},
+		Sizes: map[string]uint64{"drive-scsi0.img.fidx": uint64(len(img))},
+	})
+
+	c := clientFor(t, m, nil)
+	r := startReader(t, c, pbs.SnapshotRef{Type: "vm", ID: "100", Time: time.Unix(1700000000, 0)})
+	ctx := context.Background()
+	got, err := readIndex(ctx, r, "drive-scsi0.img.fidx")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, img) {
+		t.Fatalf("streamed %d bytes, want %d (equal: %v)", len(got), len(img), bytes.Equal(got, img))
+	}
+
+	f, err := r.OpenDynamicIndexAt(ctx, "drive-scsi0.img.fidx")
+	if err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 5000)
+	if _, err := f.ReadAt(buf, chunkSize-100); err != nil || !bytes.Equal(buf, img[chunkSize-100:chunkSize-100+5000]) {
+		t.Fatalf("ReadAt across chunks: %v", err)
+	}
+
+	// A tampered record must be refused by the manifest checksum.
+	fidx[4096] ^= 1
+	if _, err := readIndex(ctx, r, "drive-scsi0.img.fidx"); err == nil || !strings.Contains(err.Error(), "checksum") {
+		t.Fatalf("tampered index: err = %v", err)
 	}
 }

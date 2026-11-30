@@ -50,7 +50,8 @@ type cachedChunk struct {
 }
 
 // OpenDynamicIndexAt opens a .didx file for random access, verified against
-// the manifest. ".didx" is appended to name when missing. ctx bounds every
+// the manifest. ".didx" is appended to name when missing; a name ending in
+// ".fidx" opens a fixed index (VM disk image) instead. ctx bounds every
 // later read.
 func (r *ReaderSession) OpenDynamicIndexAt(ctx context.Context, name string) (*IndexFile, error) {
 	f, entries, keyed, err := r.loadIndex(ctx, name)

@@ -208,10 +208,15 @@ func (r *ReaderSession) DownloadBlob(ctx context.Context, name string) ([]byte, 
 	return data, nil
 }
 
-// loadIndex downloads a .didx file and verifies it against the manifest
-// before any chunk is fetched. keyed reports keyed chunk digests.
+// loadIndex downloads a .didx or .fidx file and verifies it against the
+// manifest before any chunk is fetched. keyed reports keyed chunk digests.
 func (r *ReaderSession) loadIndex(ctx context.Context, name string) (f ManifestFile, entries []IndexEntry, keyed bool, err error) {
-	if f, err = r.manifestFile(ctx, name, ".didx"); err != nil {
+	fixed := strings.HasSuffix(name, ".fidx")
+	suffix := ".didx"
+	if fixed {
+		suffix = ".fidx"
+	}
+	if f, err = r.manifestFile(ctx, name, suffix); err != nil {
 		return f, nil, false, err
 	}
 	keyed = f.CryptMode == string(CryptModeEncrypt)
@@ -223,9 +228,16 @@ func (r *ReaderSession) loadIndex(ctx context.Context, name string) (f ManifestF
 	if err != nil {
 		return f, nil, false, err
 	}
-	if entries, err = ParseDynamicIndex(raw); err != nil {
+	if fixed {
+		entries, err = ParseFixedIndex(raw)
+	} else {
+		entries, err = ParseDynamicIndex(raw)
+	}
+	if err != nil {
 		return f, nil, false, fmt.Errorf("pbs: %s: %w", f.Filename, err)
 	}
+	// The index checksum covers the records: digests only for a fixed
+	// index, end offset and digest for a dynamic one.
 	csum := sha256.New()
 	var prev uint64
 	for _, e := range entries {
@@ -233,7 +245,9 @@ func (r *ReaderSession) loadIndex(ctx context.Context, name string) (f ManifestF
 			return f, nil, false, fmt.Errorf("pbs: %s: chunk end offsets are not ascending", f.Filename)
 		}
 		prev = e.EndOffset
-		binary.Write(csum, binary.LittleEndian, e.EndOffset)
+		if !fixed {
+			binary.Write(csum, binary.LittleEndian, e.EndOffset)
+		}
 		csum.Write(e.Digest[:])
 	}
 	if hex.EncodeToString(csum.Sum(nil)) != f.Csum {
@@ -243,7 +257,8 @@ func (r *ReaderSession) loadIndex(ctx context.Context, name string) (f ManifestF
 }
 
 // OpenDynamicIndex streams the content of a .didx file, verified against the
-// manifest. ".didx" is appended to name when missing. A verification failure
+// manifest. ".didx" is appended to name when missing; a name ending in
+// ".fidx" streams a fixed index (VM disk image) instead. A verification failure
 // is returned from Read, never io.EOF. ctx bounds the whole stream; Close
 // releases its goroutines.
 func (r *ReaderSession) OpenDynamicIndex(ctx context.Context, name string) (io.ReadCloser, error) {

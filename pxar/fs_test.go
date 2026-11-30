@@ -93,6 +93,23 @@ func TestFS(t *testing.T) {
 }
 
 // Names sharing a goodbye hash are told apart by their filename record.
+func TestFSFifoLast(t *testing.T) {
+	// A fifo's entry is its last record; as the last child, the parent's
+	// goodbye table follows immediately.
+	fsys := openV1(t, []kid{
+		{name: "a", recs: symlink("x")},
+		{name: "ff", recs: pxar.AppendEntry(nil, pxar.Entry{Mode: 0o010644})},
+	})
+	for _, name := range []string{"a", "ff"} {
+		if _, err := fsys.Lstat(name); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+	}
+	if ents, err := fsys.ReadDir("."); err != nil || len(ents) != 2 {
+		t.Fatalf("readdir: %v %v", ents, err)
+	}
+}
+
 func TestFSHashCollision(t *testing.T) {
 	h := pxar.Hash("b")
 	fsys := openV1(t, []kid{{name: "a", recs: regular("A"), hash: h}, {name: "b", recs: regular("B"), hash: h}})
