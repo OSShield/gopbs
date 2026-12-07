@@ -14,7 +14,7 @@ import (
 //
 // The Windows reader maps NTFS metadata onto the POSIX-shaped Stat the
 // archive format expects: directories, regular files and symbolic links
-// (including junctions) keep their type; the mode's permission bits are
+// (including junctions and WSL symlinks) keep their type; the mode's permission bits are
 // synthesised (0755 for directories, 0644 for files, 0444 for read-only
 // files, 0777 for links) and ownership is recorded as uid/gid 0. Hardlinks
 // are detected through the volume serial and file index. Extended
@@ -119,7 +119,8 @@ func isLinkReparse(h windows.Handle) bool {
 	if err := windows.GetFileInformationByHandleEx(h, windows.FileAttributeTagInfo, (*byte)(unsafe.Pointer(&tag)), uint32(unsafe.Sizeof(tag))); err != nil {
 		return false
 	}
-	return tag.ReparseTag == reparseTagSymlink || tag.ReparseTag == reparseTagMountPoint
+	return tag.ReparseTag == reparseTagSymlink || tag.ReparseTag == reparseTagMountPoint ||
+		tag.ReparseTag == reparseTagLxSymlink
 }
 
 // splitNanos splits Unix nanoseconds into seconds and a non-negative
@@ -151,9 +152,34 @@ func (windowsReader) ReadDirNames(path string) ([]string, error) {
 func (windowsReader) Readlink(path string) (string, error) {
 	target, err := os.Readlink(path)
 	if err != nil {
+		// os.Readlink knows NTFS symlinks and junctions only, not WSL's
+		if lx, lxErr := readLxSymlink(path); lxErr == nil {
+			return lx, nil
+		}
 		return "", err
 	}
 	return strings.ReplaceAll(target, `\`, "/"), nil
+}
+
+// readLxSymlink reads the POSIX target of a WSL symlink
+func readLxSymlink(path string) (string, error) {
+	name, err := windows.UTF16PtrFromString(winPath(path))
+	if err != nil {
+		return "", err
+	}
+	h, err := windows.CreateFile(name, 0,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, nil,
+		windows.OPEN_EXISTING, windows.FILE_FLAG_BACKUP_SEMANTICS|windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
+	if err != nil {
+		return "", err
+	}
+	defer windows.CloseHandle(h)
+	buf := make([]byte, windows.MAXIMUM_REPARSE_DATA_BUFFER_SIZE)
+	var n uint32
+	if err := windows.DeviceIoControl(h, windows.FSCTL_GET_REPARSE_POINT, nil, 0, &buf[0], uint32(len(buf)), &n, nil); err != nil {
+		return "", err
+	}
+	return parseLxSymlink(buf[:n])
 }
 
 func (windowsReader) ReadFile(path string) ([]byte, error) { return os.ReadFile(path) }
