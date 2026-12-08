@@ -10,6 +10,7 @@ import (
 	"math/rand"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -408,4 +409,34 @@ func BenchmarkGenerateFewLarge(b *testing.B) {
 	root := benchTree(b, 8, 32<<20)
 	b.Run("sync", func(b *testing.B) { benchGenerate(b, root, 1) })
 	b.Run("async", func(b *testing.B) { benchGenerate(b, root, 0) })
+}
+
+// Opens run in the workers: with every open slow (an antivirus scan on
+// Windows), several must be in flight at once, and the output must still be
+// what the sync source gives.
+func TestAsyncOpensInParallel(t *testing.T) {
+	root := t.TempDir()
+	for i := 0; i < 64; i++ {
+		if err := os.WriteFile(filepath.Join(root, fmt.Sprintf("f%02d", i)), []byte(fmt.Sprintf("content %d", i)), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var inFlight, peak atomic.Int32
+	restore := archive.SetOpenFile(func(name string) (*os.File, error) {
+		n := inFlight.Add(1)
+		for p := peak.Load(); n > p && !peak.CompareAndSwap(p, n); p = peak.Load() {
+		}
+		time.Sleep(5 * time.Millisecond)
+		inFlight.Add(-1)
+		return os.Open(name)
+	})
+	defer restore()
+
+	asyncOut := generateWith(t, root, 8, 0, nil)
+	if !bytes.Equal(generateWith(t, root, 1, 0, nil), asyncOut) {
+		t.Fatal("async output differs from sync")
+	}
+	if peak.Load() < 2 {
+		t.Fatalf("opens ran one at a time (peak %d in flight)", peak.Load())
+	}
 }
