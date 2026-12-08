@@ -26,6 +26,7 @@ type Chunker struct {
 	winFill   uint64 // bytes of the window filled for the current chunk
 	chunkSize uint64
 	min, max  uint64
+	skip      uint64 // leading bytes of a chunk that are not hashed
 	breakMask uint32
 	breakMin  uint32
 	window    [windowSize]byte
@@ -42,9 +43,20 @@ func New(avg uint64) (*Chunker, error) {
 		return nil, fmt.Errorf("chunker: average %d must be a power of two >= %d", avg, 4*windowSize)
 	}
 	mask := uint32(avg*2 - 1)
+	minSize := avg >> 2
+	// No boundary is considered below min, and the hash that decides one
+	// depends only on the window before it, so a chunk's first bytes need
+	// no hashing: the window is filled from just far enough ahead of min
+	// for the first hash looked at to be the one at min. (A minimum of one
+	// window keeps the reference's quirk of first looking one byte later.)
+	var skip uint64
+	if minSize > windowSize+1 {
+		skip = minSize - windowSize - 1
+	}
 	return &Chunker{
-		min:       avg >> 2,
+		min:       minSize,
 		max:       avg << 2,
+		skip:      skip,
 		breakMask: mask,
 		breakMin:  mask - 2,
 	}, nil
@@ -62,55 +74,93 @@ func (c *Chunker) Reset() {
 func (c *Chunker) Scan(data []byte) int {
 	pos := 0
 
-	// Fill the window at the start of a chunk; no boundary can occur here.
+	if c.chunkSize < c.skip {
+		n := c.skip - c.chunkSize
+		if n > uint64(len(data)) {
+			n = uint64(len(data))
+		}
+		c.chunkSize += n
+		pos = int(n)
+		if c.chunkSize < c.skip {
+			return 0
+		}
+	}
+
+	// Fill the window; no boundary can occur here. A byte's place in the
+	// window is its position in the chunk modulo the window size.
 	if c.winFill < windowSize {
 		n := int(windowSize - c.winFill)
-		if n > len(data) {
-			n = len(data)
+		if n > len(data)-pos {
+			n = len(data) - pos
 		}
-		for _, b := range data[:n] {
-			c.window[c.winFill] = b
+		for _, b := range data[pos : pos+n] {
+			c.window[c.chunkSize&(windowSize-1)] = b
 			c.h = bits.RotateLeft32(c.h, 1) ^ table[b]
-			c.winFill++
+			c.chunkSize++
 		}
-		c.chunkSize += uint64(n)
-		pos = n
+		c.winFill += uint64(n)
+		pos += n
 		if c.winFill < windowSize {
 			return 0
 		}
 	}
 
-	idx := c.chunkSize & (windowSize - 1)
-	for pos < len(data) {
-		enter := data[pos]
-		leave := c.window[idx]
-		c.h = bits.RotateLeft32(c.h, 1) ^ table[leave] ^ table[enter]
-		c.chunkSize++
-		pos++
-		c.window[idx] = enter
+	// From here on the chunk is at least min long, so a boundary is wherever
+	// the hash says, or at max.
+	end := len(data)
+	forced := false
+	if room := c.max - c.chunkSize; uint64(end-pos) >= room {
+		end, forced = pos+int(room), true
+	}
+	start := pos
+	h, mask, breakMin := c.h, c.breakMask, c.breakMin
 
-		if c.shallBreak() {
+	// The byte leaving the window comes out of the window for the first
+	// windowful of this call, and straight out of data after that.
+	idx := int(c.chunkSize & (windowSize - 1))
+	ringEnd := end
+	if ringEnd > start+windowSize {
+		ringEnd = start + windowSize
+	}
+	for ; pos < ringEnd; pos++ {
+		enter := data[pos]
+		h = bits.RotateLeft32(h, 1) ^ table[c.window[idx]] ^ table[enter]
+		c.window[idx] = enter
+		idx = (idx + 1) & (windowSize - 1)
+		if h&mask >= breakMin {
 			c.Reset()
-			return pos
+			return pos + 1
 		}
-		idx = c.chunkSize & (windowSize - 1)
+	}
+	for ; pos < end; pos++ {
+		h = bits.RotateLeft32(h, 1) ^ table[data[pos-windowSize]] ^ table[data[pos]]
+		if h&mask >= breakMin {
+			c.Reset()
+			return pos + 1
+		}
+	}
+	if forced {
+		c.Reset()
+		return end
+	}
+
+	c.h = h
+	c.chunkSize += uint64(end - start)
+	if end-start > windowSize {
+		// The second loop left the window behind: put the last windowful in.
+		base := c.chunkSize - windowSize
+		for i, b := range data[end-windowSize : end] {
+			c.window[(base+uint64(i))&(windowSize-1)] = b
+		}
 	}
 	return 0
 }
 
-func (c *Chunker) shallBreak() bool {
-	if c.chunkSize >= c.max {
-		return true
-	}
-	if c.chunkSize < c.min {
-		return false
-	}
-	return c.h&c.breakMask >= c.breakMin
-}
-
 // Chunk is one content-defined chunk of a stream.
 type Chunk struct {
-	Data   []byte // owned by the consumer
+	// Data is the consumer's to keep and to change. Successive chunks may be
+	// cut from one buffer, so appending to it copies.
+	Data   []byte
 	Offset uint64 // start offset within the stream
 }
 
@@ -125,27 +175,33 @@ func Split(r io.Reader, avg uint64) iter.Seq2[Chunk, error] {
 			return
 		}
 
+		// Chunks are cut out of the buffer the stream is read into: nothing is
+		// copied but the unfinished tail of a buffer that has run out of room.
+		avgSize := int(c.min << 2)
+		bufSize := avgSize
+		if bufSize < 1<<20 {
+			bufSize = 1 << 20
+		}
 		var (
-			current []byte
-			offset  uint64
-			buf     = make([]byte, 64<<10)
+			buf    = make([]byte, 0, bufSize)
+			start  int // where the unfinished chunk begins in buf
+			offset uint64
 		)
 		for {
-			n, err := r.Read(buf)
-			seg := buf[:n]
-			for len(seg) > 0 {
-				pos := c.Scan(seg)
+			scanned := len(buf)
+			n, err := r.Read(buf[scanned:cap(buf)])
+			buf = buf[:scanned+n]
+			for scanned < len(buf) {
+				pos := c.Scan(buf[scanned:])
 				if pos == 0 {
-					current = append(current, seg...)
 					break
 				}
-				current = append(current, seg[:pos]...)
-				if !yield(Chunk{Data: current, Offset: offset}, nil) {
+				scanned += pos
+				if !yield(Chunk{Data: buf[start:scanned:scanned], Offset: offset}, nil) {
 					return
 				}
-				offset += uint64(len(current))
-				current = nil
-				seg = seg[pos:]
+				offset += uint64(scanned - start)
+				start = scanned
 			}
 			if err == io.EOF {
 				break
@@ -154,9 +210,21 @@ func Split(r io.Reader, avg uint64) iter.Seq2[Chunk, error] {
 				yield(Chunk{}, fmt.Errorf("chunker: %w", err))
 				return
 			}
+			// Out of room, or with too little left behind a finished chunk for
+			// another to be likely to fit: carry the tail over to a new buffer,
+			// twice the size if the tail is all there was.
+			if room := cap(buf) - len(buf); room == 0 || (start > 0 && room < avgSize) {
+				tail := buf[start:]
+				size := bufSize
+				if size < 2*len(tail) {
+					size = 2 * len(tail)
+				}
+				buf = append(make([]byte, 0, size), tail...)
+				start = 0
+			}
 		}
-		if len(current) > 0 {
-			yield(Chunk{Data: current, Offset: offset}, nil)
+		if len(buf) > start {
+			yield(Chunk{Data: buf[start:len(buf):len(buf)], Offset: offset}, nil)
 		}
 	}
 }
