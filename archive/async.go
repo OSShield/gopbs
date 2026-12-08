@@ -11,11 +11,17 @@ import (
 	"github.com/osshield/gopbs/scan"
 )
 
-// The async payload source. A dispatcher opens payloads in plan order (each
-// open+fstat binds the size the archive commits to), workers read contents
-// into pooled buffers under a shared byte budget, and the emitter — walking
-// the tree in the same plan order — consumes them through the payloadSource
-// seam, so sync and async emission share every byte of rendering logic.
+// The async payload source. A dispatcher queues payloads in plan order;
+// workers open them (each open+fstat binds the size the archive commits to)
+// and read contents into pooled buffers under a shared byte budget; a
+// publisher reports the bound sizes and hands the payloads on, again in plan
+// order; and the emitter — walking the tree in the same plan order —
+// consumes them through the payloadSource seam, so sync and async emission
+// share every byte of rendering logic.
+//
+// Opens run in the workers, not in the dispatcher, because an open is not
+// always cheap: on Windows every one may wait on an antivirus scan, and one
+// slow open at a time held a whole backup of small files to a crawl.
 //
 // Two bounds keep it safe:
 //   - a dispatch window caps how far open fds run ahead of emission;
@@ -31,6 +37,7 @@ type chunk struct {
 type asyncSource struct {
 	ctx      context.Context
 	delivery chan *asyncPayload // dispatch order; emitter pops from here
+	order    chan *asyncPayload // dispatch order; the publisher awaits each bind
 	work     chan *asyncPayload // consumed by workers
 	window   chan struct{}      // dispatch-window slots
 	budget   *chunkBudget
@@ -55,6 +62,7 @@ func newAsyncSource(ctx context.Context, payloads []*scan.Node, workers int, bud
 	s := &asyncSource{
 		ctx:      ctx,
 		delivery: make(chan *asyncPayload, window),
+		order:    make(chan *asyncPayload, window),
 		work:     make(chan *asyncPayload, window),
 		window:   make(chan struct{}, window),
 		budget:   newChunkBudget(ctx, budgetChunks),
@@ -62,8 +70,9 @@ func newAsyncSource(ctx context.Context, payloads []*scan.Node, workers int, bud
 		onBind:   onBind,
 	}
 
-	s.wg.Add(1)
+	s.wg.Add(2)
 	go s.dispatch(payloads)
+	go s.publish()
 	for i := 0; i < workers; i++ {
 		s.wg.Add(1)
 		go s.worker()
@@ -74,39 +83,49 @@ func newAsyncSource(ctx context.Context, payloads []*scan.Node, workers int, bud
 // wait blocks until all source goroutines exited. Callers cancel ctx first.
 func (s *asyncSource) wait() { s.wg.Wait() }
 
-// dispatch binds payload sizes in plan order and hands the open payloads to
-// the workers and to the in-order delivery queue.
+// dispatch queues the payloads in plan order, for the workers to open and
+// read and for the publisher to hand on. The window slot taken here caps how
+// many are open (or about to be) ahead of emission.
 func (s *asyncSource) dispatch(payloads []*scan.Node) {
 	defer s.wg.Done()
 	defer close(s.work)
+	defer close(s.order)
 	for seq, n := range payloads {
 		select {
 		case s.window <- struct{}{}:
 		case <-s.ctx.Done():
 			return
 		}
-
-		p := s.bind(n, seq)
-		if s.onBind != nil {
-			s.onBind(p.size, p.openErr)
-		}
-
+		p := &asyncPayload{src: s, node: n, seq: seq, chunks: make(chan chunk, 2), bound: make(chan struct{})}
 		select {
-		case s.delivery <- p:
+		case s.order <- p:
 		case <-s.ctx.Done():
-			if p.f != nil {
-				p.f.Close()
-			}
 			return
-		}
-		if p.openErr != nil {
-			close(p.chunks)
-			continue
 		}
 		select {
 		case s.work <- p:
 		case <-s.ctx.Done():
-			p.f.Close()
+			return
+		}
+	}
+}
+
+// publish reports each payload's bound size and delivers it to the emitter,
+// in plan order, as soon as its worker has opened it.
+func (s *asyncSource) publish() {
+	defer s.wg.Done()
+	for p := range s.order {
+		select {
+		case <-p.bound:
+		case <-s.ctx.Done():
+			return
+		}
+		if s.onBind != nil {
+			s.onBind(p.size, p.openErr)
+		}
+		select {
+		case s.delivery <- p:
+		case <-s.ctx.Done():
 			return
 		}
 	}
@@ -114,30 +133,41 @@ func (s *asyncSource) dispatch(payloads []*scan.Node) {
 
 // bind opens a payload and fixes the size the archive commits to (fstat on
 // the open fd for files, the declared size for streams).
-func (s *asyncSource) bind(n *scan.Node, seq int) *asyncPayload {
-	p := &asyncPayload{src: s, node: n, seq: seq, chunks: make(chan chunk, 2)}
+func (s *asyncSource) bind(p *asyncPayload) {
+	n := p.node
 	if n.Kind == scan.KindStream {
 		p.size = n.Stat.Size
-		return p
+		return
 	}
-	f, err := os.Open(n.Path)
+	f, err := openFile(n.Path)
 	if err != nil {
 		p.openErr = fmt.Errorf("archive: %w", err)
-		return p
+		return
 	}
 	info, err := f.Stat()
 	if err != nil {
 		f.Close()
 		p.openErr = fmt.Errorf("archive: %w", err)
-		return p
+		return
 	}
 	p.f, p.size, p.mtime = f, info.Size(), info.ModTime()
-	return p
 }
+
+// openFile is os.Open; a variable so tests can make opens slow
+var openFile = os.Open
 
 func (s *asyncSource) worker() {
 	defer s.wg.Done()
 	for p := range s.work {
+		if s.ctx.Err() != nil {
+			continue // cancelled: leave what is still queued unopened
+		}
+		s.bind(p)
+		close(p.bound)
+		if p.openErr != nil {
+			close(p.chunks)
+			continue
+		}
 		s.read(p)
 	}
 }
@@ -279,6 +309,7 @@ type asyncPayload struct {
 	mtime   time.Time
 	f       *os.File
 	openErr error
+	bound   chan struct{} // closed by the worker once size, f and openErr are set
 	chunks  chan chunk
 	err     error // read failure; set before chunks is closed
 	warns   []Warning

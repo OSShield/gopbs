@@ -360,11 +360,24 @@ func produceFramed(fr *reuse.Reader, avg uint64, emit func(chunkJob) bool) error
 	if err != nil {
 		return err
 	}
+	if avg == 0 {
+		avg = chunker.DefaultAvg
+	}
 	var (
 		current []byte
 		offset  uint64
 		seq     int
 	)
+	// grow appends to the chunk being assembled, in a buffer that starts at
+	// the average chunk size and doubles: append's own growth would copy a
+	// large chunk several times over on its way up.
+	grow := func(seg []byte) {
+		if cap(current)-len(current) < len(seg) {
+			size := max(2*cap(current), len(current)+len(seg), int(avg))
+			current = append(make([]byte, 0, size), current...)
+		}
+		current = append(current, seg...)
+	}
 	cut := func() bool {
 		if len(current) == 0 {
 			return true
@@ -391,10 +404,10 @@ func produceFramed(fr *reuse.Reader, avg uint64, emit func(chunkJob) bool) error
 			for len(seg) > 0 {
 				pos := c.Scan(seg)
 				if pos == 0 {
-					current = append(current, seg...)
+					grow(seg)
 					break
 				}
-				current = append(current, seg[:pos]...)
+				grow(seg[:pos])
 				if !cut() {
 					return errors.New("canceled")
 				}

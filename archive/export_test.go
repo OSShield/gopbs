@@ -3,6 +3,7 @@ package archive
 import (
 	"bytes"
 	"context"
+	"os"
 	"sync"
 
 	"github.com/osshield/gopbs/scan"
@@ -42,7 +43,8 @@ func AsyncPayloadRun(n *scan.Node, mutate func()) (int64, []byte, []Warning, err
 		budget: newChunkBudget(ctx, 4),
 		pool:   sync.Pool{New: func() any { return make([]byte, copyChunk) }},
 	}
-	p := s.bind(n, 0)
+	p := &asyncPayload{src: s, node: n, chunks: make(chan chunk, 2)}
+	s.bind(p)
 	if p.openErr != nil {
 		return 0, nil, nil, p.openErr
 	}
@@ -54,4 +56,12 @@ func AsyncPayloadRun(n *scan.Node, mutate func()) (int64, []byte, []Warning, err
 	var buf bytes.Buffer
 	err := p.Copy(&countWriter{ctx: ctx, w: &buf})
 	return p.size, buf.Bytes(), p.warns, err
+}
+
+// SetOpenFile replaces the async source's file open (to make opens slow) and
+// returns what puts it back.
+func SetOpenFile(open func(string) (*os.File, error)) (restore func()) {
+	prev := openFile
+	openFile = open
+	return func() { openFile = prev }
 }
