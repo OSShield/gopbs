@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"sync"
 	"time"
 
 	"github.com/osshield/gopbs/scan"
@@ -49,6 +50,14 @@ func (syncSource) open(n *scan.Node) (payload, error) {
 }
 
 const copyChunk = 1 << 20
+
+// copyBufs holds the synchronous source's copy buffers: one per file would
+// have a tree of small files allocate (and the runtime clear) a megabyte for
+// each of them.
+var copyBufs = sync.Pool{New: func() any {
+	buf := make([]byte, copyChunk)
+	return &buf
+}}
 
 type filePayload struct {
 	node  *scan.Node
@@ -123,7 +132,12 @@ func (p *streamPayload) Copy(w *countWriter) error {
 // Read errors other than EOF abort the archive (they are I/O failures, not
 // size races).
 func copyExactly(w *countWriter, r io.Reader, size int64) (int64, error) {
-	buf := make([]byte, copyChunk)
+	if size <= 0 {
+		return 0, nil
+	}
+	bufp := copyBufs.Get().(*[]byte)
+	defer copyBufs.Put(bufp)
+	buf := *bufp
 	var fromSource int64
 	for fromSource < size {
 		want := size - fromSource
@@ -150,8 +164,8 @@ func copyExactly(w *countWriter, r io.Reader, size int64) (int64, error) {
 		if n > copyChunk {
 			n = copyChunk
 		}
-		zeros := make([]byte, n)
-		if err := w.write(zeros); err != nil {
+		clear(buf[:n])
+		if err := w.write(buf[:n]); err != nil {
 			return fromSource, err
 		}
 		pad -= n
