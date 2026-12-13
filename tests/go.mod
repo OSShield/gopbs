@@ -7,10 +7,10 @@ require github.com/osshield/gopbs v0.0.0
 require (
 	github.com/dchest/siphash v1.2.3 // indirect
 	github.com/klauspost/compress v1.20.5 // indirect
-	golang.org/x/crypto v0.60.0 // indirect
-	golang.org/x/net v0.63.0 // indirect
-	golang.org/x/sys v0.50.0 // indirect
-	golang.org/x/text v0.44.0 // indirect
+	golang.org/x/crypto v0.61.0 // indirect
+	golang.org/x/net v0.64.0 // indirect
+	golang.org/x/sys v0.51.0 // indirect
+	golang.org/x/text v0.45.0 // indirect
 )
 
 replace github.com/osshield/gopbs => ../
