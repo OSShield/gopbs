@@ -108,6 +108,16 @@ func winStat(path string, noFollow bool) (Stat, error) {
 	}
 	if mode&ModeTypeMask == ModeRegular {
 		st.Size = int64(info.FileSizeHigh)<<32 | int64(info.FileSizeLow)
+		// A non-link reparse point (App-V, cloud placeholder, ...) is opened through its
+		// filter driver, which is often missing on a VSS shadow copy. Probe it the
+		// way the archiver will, so it fails here (skippable) instead of at emit (fatal).
+		if noFollow && attrs&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+			f, err := os.Open(path)
+			if err != nil {
+				return Stat{}, err
+			}
+			f.Close()
+		}
 	}
 	return st, nil
 }
