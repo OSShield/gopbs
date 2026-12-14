@@ -106,8 +106,13 @@ run two indexes concurrently, so calls can arrive from two goroutines.
 (without `SkipOnError`) abort the backup. Non-fatal events are reported as
 `archive.Warning` values (collected in the result and via `OnWarn`):
 
-- `WarnSkipped` — an entry could not be scanned and was omitted
-  (`scan.Options.SkipOnError`).
+- `WarnSkipped` — an entry was omitted: it could not be scanned, or a
+  file could not be opened when its content was written (both under
+  `scan.Options.SkipOnError`, like proxmox-backup-client skips files it
+  cannot open; a hardlink to a skipped file goes too), or it is a Windows
+  cloud placeholder whose content is not stored locally (unless
+  `scan.Options.IncludeCloudPlaceholders`). Read errors after a file was
+  opened still abort the backup.
 - `WarnSizeChanged` — a payload yielded a different byte count than the
   committed size and was padded/truncated.
 - `WarnTorn` — a file's size or mtime changed *while* its content was read;

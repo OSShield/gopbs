@@ -30,6 +30,12 @@ const (
 	reparseTagMountPoint = 0xA0000003
 )
 
+// Cloud placeholder attributes (winnt.h)
+const (
+	fileAttributeRecallOnOpen       = 0x00040000
+	fileAttributeRecallOnDataAccess = 0x00400000
+)
+
 // fileAttributeTagInfo is FILE_ATTRIBUTE_TAG_INFO
 type fileAttributeTagInfo struct {
 	FileAttributes uint32
@@ -108,6 +114,13 @@ func winStat(path string, noFollow bool) (Stat, error) {
 	}
 	if mode&ModeTypeMask == ModeRegular {
 		st.Size = int64(info.FileSizeHigh)<<32 | int64(info.FileSizeLow)
+		// Cloud placeholders keep these attributes visible even when the reparse
+		// point itself is hidden from the process. No probe for them: opening a
+		// RECALL_ON_OPEN file would start the download.
+		if attrs&(fileAttributeRecallOnDataAccess|fileAttributeRecallOnOpen|windows.FILE_ATTRIBUTE_OFFLINE) != 0 {
+			st.Offline = true
+			return st, nil
+		}
 		// A non-link reparse point (App-V, cloud placeholder, ...) is opened through its
 		// filter driver, which is often missing on a VSS shadow copy. Probe it the
 		// way the archiver will, so it fails here (skippable) instead of at emit (fatal).

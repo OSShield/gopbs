@@ -2,8 +2,10 @@ package archive
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
+	"sync"
 
 	"github.com/osshield/gopbs/pxar"
 	"github.com/osshield/gopbs/scan"
@@ -48,6 +50,25 @@ type emitter struct {
 	// linkTargets maps archive paths of emitted hardlink-target candidates
 	// (regular files with nlink > 1) to the start of their filename record.
 	linkTargets map[string]uint64
+
+	// skipOpen leaves files that cannot be opened out of the archive (with a
+	// warning) instead of failing it; skipped records their archive paths.
+	skipOpen bool
+	skipped  *skipSet
+}
+
+// errSkipped tells the parent directory that a child left no records
+var errSkipped = errors.New("archive: entry skipped")
+
+// skip records n as left out of the archive and reports it
+func (em *emitter) skip(n *scan.Node, apath string, err error) error {
+	em.skipped.add(apath)
+	path := n.Path
+	if path == "" {
+		path = apath
+	}
+	em.warn(Warning{Kind: WarnSkipped, Path: path, Err: err})
+	return errSkipped
 }
 
 func (em *emitter) run(root *scan.Node) error {
@@ -72,6 +93,34 @@ func (em *emitter) run(root *scan.Node) error {
 // upstream encoder), even though the metadata stream only holds the 32-byte
 // ref. Zero for every other node kind, and always zero in v1.
 func (em *emitter) node(n *scan.Node, apath string, isRoot bool) (goodbyeExtra uint64, err error) {
+	// Bind the payload before any of the node's records are rendered: the
+	// source opens the file and fstats the fd, so the size written is the
+	// freshest observable value (v2: the payload stream binds it and the ref
+	// arrives through em.refs). Binding first also lets a file that cannot be
+	// opened be left out whole, like proxmox-backup-client does.
+	var (
+		pl              payload
+		refOff, refSize uint64
+	)
+	switch n.Kind {
+	case scan.KindFile, scan.KindStream:
+		if em.refs != nil {
+			refOff, refSize, err = em.refs.next()
+		} else if pl, err = em.src.open(n); err == nil {
+			defer pl.Close()
+		}
+		if err != nil {
+			if em.skipOpen && !isRoot && isOpenError(err) {
+				return 0, em.skip(n, apath, err)
+			}
+			return 0, err
+		}
+	case scan.KindHardlink:
+		if _, ok := em.linkTargets[n.LinkTarget]; !ok && em.skipped.has(n.LinkTarget) {
+			return 0, em.skip(n, apath, fmt.Errorf("hardlink target %s was skipped", n.LinkTarget))
+		}
+	}
+
 	start := em.w.pos
 
 	if !isRoot {
@@ -88,18 +137,6 @@ func (em *emitter) node(n *scan.Node, apath string, isRoot bool) (goodbyeExtra u
 		return 0, em.w.write(pxar.AppendHardlink(em.scratch(), start-targetStart, n.LinkTarget))
 	}
 
-	// Bind payload size before any of the node's records are rendered: the
-	// source opens the file and fstats the fd, so the size written into the
-	// payload header is the freshest observable value. (v2: binding happens
-	// on the payload stream's side; the ref arrives through em.refs below.)
-	var pl payload
-	if em.refs == nil && (n.Kind == scan.KindFile || n.Kind == scan.KindStream) {
-		if pl, err = em.src.open(n); err != nil {
-			return 0, err
-		}
-		defer pl.Close()
-	}
-
 	entryStart := em.w.pos
 	if err := em.metadata(n); err != nil {
 		return 0, err
@@ -111,6 +148,9 @@ func (em *emitter) node(n *scan.Node, apath string, isRoot bool) (goodbyeExtra u
 		for _, child := range n.Children {
 			childStart := em.w.pos
 			extra, err := em.node(child, joinArchive(apath, child.Name), false)
+			if err == errSkipped {
+				continue // nothing written; no goodbye item
+			}
 			if err != nil {
 				return 0, err
 			}
@@ -131,14 +171,10 @@ func (em *emitter) node(n *scan.Node, apath string, isRoot bool) (goodbyeExtra u
 
 	case scan.KindFile, scan.KindStream:
 		if em.refs != nil {
-			offset, size, err := em.refs.next()
-			if err != nil {
+			if err := em.w.write(pxar.AppendPayloadRef(em.scratch(), refOff, refSize)); err != nil {
 				return 0, err
 			}
-			if err := em.w.write(pxar.AppendPayloadRef(em.scratch(), offset, size)); err != nil {
-				return 0, err
-			}
-			goodbyeExtra = size
+			goodbyeExtra = refSize
 		} else {
 			size := pl.Size()
 			if err := em.w.write(pxar.AppendPayloadHeader(em.scratch(), uint64(size))); err != nil {
@@ -231,4 +267,37 @@ func joinArchive(prefix, name string) string {
 		return name
 	}
 	return prefix + "/" + name
+}
+
+// skipSet holds the archive paths of entries left out at emission time, for
+// hardlinks to them and for the v1 catalog (generated from a fresh scan, so
+// it matches by path, not by node)
+type skipSet struct {
+	mu sync.Mutex
+	m  map[string]struct{}
+}
+
+func (s *skipSet) add(apath string) {
+	s.mu.Lock()
+	if s.m == nil {
+		s.m = make(map[string]struct{})
+	}
+	s.m[apath] = struct{}{}
+	s.mu.Unlock()
+}
+
+func (s *skipSet) has(apath string) bool {
+	if s == nil {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, ok := s.m[apath]
+	return ok
+}
+
+func (s *skipSet) reset() {
+	s.mu.Lock()
+	s.m = nil
+	s.mu.Unlock()
 }

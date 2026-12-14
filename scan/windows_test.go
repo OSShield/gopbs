@@ -117,3 +117,23 @@ func TestWindowsReaderRejectsUnopenableReparse(t *testing.T) {
 		t.Errorf("Lstat of unopenable reparse point succeeded: %+v", st)
 	}
 }
+
+// FILE_ATTRIBUTE_OFFLINE (settable without a cloud provider) marks the file as
+// not stored locally.
+func TestWindowsReaderMarksOffline(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "online-only.txt")
+	if err := os.WriteFile(file, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	name, _ := windows.UTF16PtrFromString(file)
+	if err := windows.SetFileAttributes(name, windows.FILE_ATTRIBUTE_OFFLINE); err != nil {
+		t.Skipf("cannot set FILE_ATTRIBUTE_OFFLINE: %v", err)
+	}
+	st, err := (windowsReader{}).Lstat(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !st.Offline {
+		t.Errorf("offline file not marked: %+v", st)
+	}
+}

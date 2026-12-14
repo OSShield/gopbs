@@ -31,7 +31,8 @@ func (a *Archive) CatalogEntryName() string {
 // GenerateCatalog builds the node tree and returns the .pcat1 catalog as a
 // stream. It uses scan-time metadata: sizes of files that change afterwards
 // may differ from the archive's late-bound payload sizes (the catalog is a
-// lookup aid, not the archive's source of truth).
+// lookup aid, not the archive's source of truth). Entries the preceding
+// GenerateV1 left out because they could not be opened are omitted.
 func (a *Archive) GenerateCatalog(ctx context.Context) (io.ReadCloser, error) {
 	root, err := a.buildTree(false)
 	if err != nil {
@@ -40,12 +41,12 @@ func (a *Archive) GenerateCatalog(ctx context.Context) (io.ReadCloser, error) {
 
 	pr, pw := io.Pipe()
 	go func() {
-		pw.CloseWithError(writeCatalog(&countWriter{ctx: ctx, w: pw}, root, a.CatalogEntryName()))
+		pw.CloseWithError(writeCatalog(&countWriter{ctx: ctx, w: pw}, root, a.CatalogEntryName(), &a.skipped))
 	}()
 	return pr, nil
 }
 
-func writeCatalog(w io.Writer, root *scan.Node, entryName string) error {
+func writeCatalog(w io.Writer, root *scan.Node, entryName string, skipped *skipSet) error {
 	cw, err := catalog.NewWriter(w)
 	if err != nil {
 		return err
@@ -54,7 +55,7 @@ func writeCatalog(w io.Writer, root *scan.Node, entryName string) error {
 		return err
 	}
 	for _, child := range root.Children {
-		if err := catalogNode(cw, child); err != nil {
+		if err := catalogNode(cw, child, child.Name, skipped); err != nil {
 			return err
 		}
 	}
@@ -64,14 +65,17 @@ func writeCatalog(w io.Writer, root *scan.Node, entryName string) error {
 	return cw.Finish()
 }
 
-func catalogNode(cw *catalog.Writer, n *scan.Node) error {
+func catalogNode(cw *catalog.Writer, n *scan.Node, apath string, skipped *skipSet) error {
+	if skipped.has(apath) {
+		return nil
+	}
 	switch n.Kind {
 	case scan.KindDirectory:
 		if err := cw.StartDirectory(n.Name); err != nil {
 			return err
 		}
 		for _, child := range n.Children {
-			if err := catalogNode(cw, child); err != nil {
+			if err := catalogNode(cw, child, joinArchive(apath, child.Name), skipped); err != nil {
 				return err
 			}
 		}

@@ -361,3 +361,36 @@ func TestNewScannerRejectsBadPattern(t *testing.T) {
 		t.Errorf("NewScanner error = %v", err)
 	}
 }
+
+// offlineReader reports files ending in .cloud as cloud placeholders.
+type offlineReader struct{ scan.MetadataReader }
+
+func (o offlineReader) Lstat(path string) (scan.Stat, error) {
+	st, err := o.MetadataReader.Lstat(path)
+	st.Offline = err == nil && strings.HasSuffix(path, ".cloud")
+	return st, err
+}
+
+// Placeholders are left out with a warning unless IncludeCloudPlaceholders
+// is set; explicitly excluded ones are not warned about.
+func TestScanCloudPlaceholders(t *testing.T) {
+	root := t.TempDir()
+	writeTree(t, root, "a.txt", "b.cloud", "skip.cloud")
+	inner, err := scan.DefaultReader()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var warned []string
+	n := scanWith(t, root, scan.Options{
+		Reader:  offlineReader{inner},
+		Exclude: []string{"skip.cloud"},
+		OnWarn:  func(w scan.Warning) { warned = append(warned, filepath.Base(w.Path)) },
+	})
+	assertPaths(t, n, "a.txt")
+	if len(warned) != 1 || warned[0] != "b.cloud" {
+		t.Errorf("warnings %v, want [b.cloud]", warned)
+	}
+
+	n = scanWith(t, root, scan.Options{Reader: offlineReader{inner}, IncludeCloudPlaceholders: true})
+	assertPaths(t, n, "a.txt", "b.cloud", "skip.cloud")
+}

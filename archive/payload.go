@@ -1,6 +1,7 @@
 package archive
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -31,20 +32,34 @@ type payload interface {
 	Close() error
 }
 
+// openError is a payload that could not be opened (or fstat'ed) at bind
+// time. Under Options.Scan.SkipOnError the entry is left out of the archive
+// with a warning, like an entry the scan could not read; every other
+// emission error stays fatal.
+type openError struct{ err error }
+
+func (e *openError) Error() string { return "archive: " + e.err.Error() }
+func (e *openError) Unwrap() error { return e.err }
+
+func isOpenError(err error) bool {
+	var oe *openError
+	return errors.As(err, &oe)
+}
+
 type syncSource struct{}
 
 func (syncSource) open(n *scan.Node) (payload, error) {
 	if n.Kind == scan.KindStream {
 		return &streamPayload{node: n}, nil
 	}
-	f, err := os.Open(n.Path)
+	f, err := openFile(n.Path)
 	if err != nil {
-		return nil, fmt.Errorf("archive: %w", err)
+		return nil, &openError{err}
 	}
 	info, err := f.Stat() // fstat on the open fd: no path race
 	if err != nil {
 		f.Close()
-		return nil, fmt.Errorf("archive: %w", err)
+		return nil, &openError{err}
 	}
 	return &filePayload{node: n, f: f, size: info.Size(), mtime: info.ModTime()}, nil
 }

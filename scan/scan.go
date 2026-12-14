@@ -79,8 +79,13 @@ type Options struct {
 	// future non-Linux implementations).
 	Reader MetadataReader
 	// SkipOnError downgrades per-entry scan failures to warnings, omitting
-	// the entry, instead of failing the scan.
+	// the entry, instead of failing the scan. The archive applies it to
+	// files that cannot be opened when their content is written, too.
 	SkipOnError bool
+	// IncludeCloudPlaceholders archives files whose content is not stored
+	// locally (Stat.Offline), downloading them through their provider while
+	// the archive is written. By default they are left out with a warning.
+	IncludeCloudPlaceholders bool
 	// OnWarn receives warnings; nil discards them.
 	OnWarn func(Warning)
 	// SkipQuotaProjIDs disables the per-node quota project id lookup, which
@@ -295,8 +300,14 @@ func (s *Scanner) scanChild(abs, name, archivePath string) (*Node, error) {
 	if s.excluded(abs, archivePath, st) {
 		return nil, nil
 	}
+	if st.Offline && !s.opts.IncludeCloudPlaceholders {
+		s.warn(abs, errNotLocal)
+		return nil, nil
+	}
 	return s.scanNode(abs, name, archivePath, st)
 }
+
+var errNotLocal = errors.New("content not stored locally (cloud placeholder); set IncludeCloudPlaceholders to back it up")
 
 // excluded applies the active patterns (last match wins) and then the
 // Filter, which can veto even a pattern re-include. Roots never get here.

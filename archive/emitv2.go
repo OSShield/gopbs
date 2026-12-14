@@ -20,6 +20,9 @@ type payloadEmitter struct {
 	ledger  *refLedger
 	publish bool          // the source does not self-publish binds (sync mode)
 	inject  *reuse.Writer // set when the stream is framed
+	// skipOpen leaves files that cannot be opened out of the stream; the
+	// metadata emitter drops their entries and reports them
+	skipOpen bool
 }
 
 func (pe *payloadEmitter) run(plan []payloadPlan) error {
@@ -52,6 +55,9 @@ func (pe *payloadEmitter) payload(p payloadPlan) error {
 		}
 	}
 	if err != nil {
+		if pe.skipOpen && isOpenError(err) {
+			return nil
+		}
 		return err
 	}
 	defer pl.Close()

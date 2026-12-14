@@ -141,19 +141,19 @@ func (s *asyncSource) bind(p *asyncPayload) {
 	}
 	f, err := openFile(n.Path)
 	if err != nil {
-		p.openErr = fmt.Errorf("archive: %w", err)
+		p.openErr = &openError{err}
 		return
 	}
 	info, err := f.Stat()
 	if err != nil {
 		f.Close()
-		p.openErr = fmt.Errorf("archive: %w", err)
+		p.openErr = &openError{err}
 		return
 	}
 	p.f, p.size, p.mtime = f, info.Size(), info.ModTime()
 }
 
-// openFile is os.Open; a variable so tests can make opens slow
+// openFile is os.Open; a variable so tests can make opens slow or fail
 var openFile = os.Open
 
 func (s *asyncSource) worker() {

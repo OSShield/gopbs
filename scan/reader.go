@@ -14,6 +14,11 @@ type Stat struct {
 	Dev        uint64 // containing device (hardlink identity)
 	Ino        uint64 // inode number (hardlink identity)
 	Rdev       pxar.Device
+	// Offline marks a regular file whose content is not stored locally (a
+	// Windows cloud placeholder: OneDrive online-only, Phone Link, ...);
+	// reading it downloads it from its provider. See
+	// Options.IncludeCloudPlaceholders.
+	Offline bool
 }
 
 // Xattr is one extended attribute (see pxar.Xattr).

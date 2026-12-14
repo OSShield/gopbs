@@ -13,15 +13,24 @@ import (
 // records. Publishing happens at size-binding time — open+fstat — so metadata
 // emission awaits dispatch progress, never payload read completion.
 type refLedger struct {
-	mu    sync.Mutex
-	cond  *sync.Cond
-	sizes []int64
-	err   error // terminal: a bind failure or a failed payload stream
-	done  <-chan struct{}
+	mu      sync.Mutex
+	cond    *sync.Cond
+	entries []bindEntry
+	err     error // terminal: a bind failure or a failed payload stream
+	done    <-chan struct{}
+	// skipOpen records open failures per entry instead of failing the
+	// ledger (Options.Scan.SkipOnError): the file is left out of both streams
+	skipOpen bool
 }
 
-func newRefLedger(done <-chan struct{}) *refLedger {
-	l := &refLedger{done: done}
+// bindEntry is one payload's bound size, or the open error it is skipped for
+type bindEntry struct {
+	size int64
+	err  error
+}
+
+func newRefLedger(done <-chan struct{}, skipOpen bool) *refLedger {
+	l := &refLedger{done: done, skipOpen: skipOpen}
 	l.cond = sync.NewCond(&l.mu)
 	go func() {
 		<-done
@@ -30,18 +39,18 @@ func newRefLedger(done <-chan struct{}) *refLedger {
 	return l
 }
 
-// publish records the bound size of the next payload in plan order, or
-// poisons the ledger when binding failed (the failed payload gets no size —
-// generation is aborting).
+// publish records the bound size of the next payload in plan order. A bind
+// failure poisons the ledger (generation is aborting), except an open error
+// under skipOpen, which only that entry carries.
 func (l *refLedger) publish(size int64, err error) {
 	l.mu.Lock()
 	switch {
 	case l.err != nil:
 		// Already poisoned; whatever binds after the failure is void.
-	case err != nil:
+	case err != nil && !(l.skipOpen && isOpenError(err)):
 		l.err = err
 	default:
-		l.sizes = append(l.sizes, size)
+		l.entries = append(l.entries, bindEntry{size, err})
 	}
 	l.mu.Unlock()
 	l.cond.Broadcast()
@@ -58,11 +67,11 @@ func (l *refLedger) fail(err error) {
 }
 
 // get blocks until payload i's size is bound (or the ledger failed) and
-// returns it.
+// returns it, or the open error the payload is skipped for.
 func (l *refLedger) get(i int) (int64, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	for len(l.sizes) <= i && l.err == nil {
+	for len(l.entries) <= i && l.err == nil {
 		select {
 		case <-l.done:
 			return 0, fmt.Errorf("archive: generation canceled")
@@ -70,10 +79,10 @@ func (l *refLedger) get(i int) (int64, error) {
 		}
 		l.cond.Wait()
 	}
-	if l.err != nil && len(l.sizes) <= i {
+	if l.err != nil && len(l.entries) <= i {
 		return 0, l.err
 	}
-	return l.sizes[i], nil
+	return l.entries[i].size, l.entries[i].err
 }
 
 // refReader hands the metadata emitter one PAYLOAD_REF per regular file in
@@ -108,7 +117,7 @@ func (r *refReader) next() (offset, size uint64, err error) {
 	}
 	s, err := r.ledger.get(p.readSeq)
 	if err != nil {
-		return 0, 0, err
+		return 0, 0, err // a skipped file takes no space in the payload stream
 	}
 	offset = r.offset
 	r.offset += pxar.HeaderSize + uint64(s)

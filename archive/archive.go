@@ -117,6 +117,9 @@ type Archive struct {
 	cliPatterns []byte
 
 	reuseStats ReuseStats
+	// skipped lists the entries the last Generate* left out because they
+	// could not be opened (Options.Scan.SkipOnError); GenerateCatalog omits them
+	skipped skipSet
 }
 
 // ReuseStats reports the outcome of metadata change detection for the most
@@ -426,6 +429,7 @@ func (a *Archive) GenerateV1(ctx context.Context) (io.ReadCloser, error) {
 		workers = runtime.GOMAXPROCS(0)
 	}
 
+	a.skipped.reset()
 	pr, pw := io.Pipe()
 	go func() {
 		genCtx, cancel := context.WithCancel(ctx)
@@ -439,9 +443,11 @@ func (a *Archive) GenerateV1(ctx context.Context) (io.ReadCloser, error) {
 		}
 
 		em := &emitter{
-			w:    &countWriter{ctx: genCtx, w: pw},
-			src:  src,
-			warn: a.warn,
+			w:        &countWriter{ctx: genCtx, w: pw},
+			src:      src,
+			warn:     a.warn,
+			skipOpen: a.opts.Scan.SkipOnError,
+			skipped:  &a.skipped,
 		}
 		err := em.run(root)
 		cancel()
@@ -482,8 +488,9 @@ func (a *Archive) GenerateV2(ctx context.Context) (meta, payload io.ReadCloser, 
 		workers = runtime.GOMAXPROCS(0)
 	}
 
+	a.skipped.reset()
 	genCtx, cancel := context.WithCancel(ctx)
-	ledger := newRefLedger(genCtx.Done())
+	ledger := newRefLedger(genCtx.Done(), a.opts.Scan.SkipOnError)
 
 	// The plan decides per file whether its content is read or referenced
 	// from the previous snapshot; only read files enter the payload source
@@ -507,10 +514,12 @@ func (a *Archive) GenerateV2(ctx context.Context) (meta, payload io.ReadCloser, 
 	go func() {
 		defer wg.Done()
 		em := &emitter{
-			w:       &countWriter{ctx: genCtx, w: metaW},
-			warn:    a.warn,
-			refs:    newRefReader(ledger, plan),
-			prelude: a.prelude(),
+			w:        &countWriter{ctx: genCtx, w: metaW},
+			warn:     a.warn,
+			refs:     newRefReader(ledger, plan),
+			prelude:  a.prelude(),
+			skipOpen: a.opts.Scan.SkipOnError,
+			skipped:  &a.skipped,
 		}
 		metaW.CloseWithError(em.run(root))
 	}()
@@ -523,12 +532,13 @@ func (a *Archive) GenerateV2(ctx context.Context) (meta, payload io.ReadCloser, 
 			payOut = inject
 		}
 		pe := &payloadEmitter{
-			w:       &countWriter{ctx: genCtx, w: payOut},
-			src:     src,
-			warn:    a.warn,
-			ledger:  ledger,
-			publish: async == nil,
-			inject:  inject,
+			w:        &countWriter{ctx: genCtx, w: payOut},
+			src:      src,
+			warn:     a.warn,
+			ledger:   ledger,
+			publish:  async == nil,
+			inject:   inject,
+			skipOpen: a.opts.Scan.SkipOnError,
 		}
 		err := pe.run(plan)
 		if err != nil {
