@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"slices"
 	"sort"
+	"strings"
 	"sync"
 	"testing"
 
@@ -153,3 +154,58 @@ func TestSkipUnopenableAtEmit(t *testing.T) {
 type finder struct{ n *decNode }
 
 func (f finder) find(p string) bool { return f.n.find(p) != nil }
+
+// failingStream is a stream whose source can't be opened (a remote object)
+type failingStream struct{ io.Reader }
+
+func (failingStream) Open() error { return fs.ErrPermission }
+
+// A stream implementing StreamOpener whose Open fails is skipped like an
+// unopenable file under SkipOnError.
+func TestSkipUnopenableStream(t *testing.T) {
+	for _, workers := range []int{1, 4} {
+		for _, v2 := range []bool{false, true} {
+			var skipped []string
+			var mu sync.Mutex
+			a, err := archive.New(archive.Options{
+				Name:    "streams",
+				Workers: workers,
+				Scan:    scan.Options{SkipOnError: true},
+				OnWarn: func(w archive.Warning) {
+					if w.Kind == archive.WarnSkipped {
+						mu.Lock()
+						skipped = append(skipped, w.Path)
+						mu.Unlock()
+					}
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := a.AddStream("ok.txt", 2, strings.NewReader("ok")); err != nil {
+				t.Fatal(err)
+			}
+			if err := a.AddStream("gone.txt", 3, failingStream{strings.NewReader("bad")}); err != nil {
+				t.Fatal(err)
+			}
+			var dec *decNode
+			if v2 {
+				dec, err = parseArchiveV2(generateV2(t, a))
+			} else {
+				dec, err = parseArchive(generate(t, a))
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if c := dec.find("ok.txt"); c == nil || string(c.content) != "ok" {
+				t.Errorf("workers=%d v2=%v: ok.txt: %+v", workers, v2, c)
+			}
+			if dec.find("gone.txt") != nil {
+				t.Errorf("workers=%d v2=%v: gone.txt archived despite failing to open", workers, v2)
+			}
+			if len(skipped) != 1 {
+				t.Errorf("workers=%d v2=%v: skip warnings %v, want one", workers, v2, skipped)
+			}
+		}
+	}
+}

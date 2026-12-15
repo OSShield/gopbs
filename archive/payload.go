@@ -46,10 +46,29 @@ func isOpenError(err error) bool {
 	return errors.As(err, &oe)
 }
 
+// StreamOpener is implemented by a KindStream reader that can fail to open
+// (a remote object, say). Open is called before the node is written, so with
+// Scan.SkipOnError an open failure skips the entry like an unopenable file.
+type StreamOpener interface {
+	Open() error
+}
+
+func openStream(n *scan.Node) error {
+	if o, ok := n.Stream.(StreamOpener); ok {
+		if err := o.Open(); err != nil {
+			return &openError{err}
+		}
+	}
+	return nil
+}
+
 type syncSource struct{}
 
 func (syncSource) open(n *scan.Node) (payload, error) {
 	if n.Kind == scan.KindStream {
+		if err := openStream(n); err != nil {
+			return nil, err
+		}
 		return &streamPayload{node: n}, nil
 	}
 	f, err := openFile(n.Path)

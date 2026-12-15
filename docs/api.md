@@ -132,6 +132,10 @@ stream, _ := a.GenerateV1(ctx)       // io.ReadCloser; Close aborts generation
 - `Workers: 1` is fully synchronous; any other value reads payloads in
   parallel and reassembles them in the right order. Output is byte-identical
   in both modes, we test for this.
+- A stream reader that implements `archive.StreamOpener` gets `Open()` called
+  just before its entry is written. A failure skips it like an unopenable file
+  under `SkipOnError`; otherwise it fails the archive. A read error after
+  `Open` always fails it.
 - `GenerateV2` returns two streams that must be consumed **concurrently**
   (metadata emission can await payload dispatch progress) and both closed.
 - `GenerateCatalog` produces the matching `.pcat1` for the V1 format;
