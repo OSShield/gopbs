@@ -136,6 +136,10 @@ func (s *asyncSource) publish() {
 func (s *asyncSource) bind(p *asyncPayload) {
 	n := p.node
 	if n.Kind == scan.KindStream {
+		if err := openStream(n); err != nil {
+			p.openErr = err
+			return
+		}
 		p.size = n.Stat.Size
 		return
 	}
